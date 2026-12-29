@@ -1,4 +1,8 @@
 {
   "name": "Sanskrit Spell Checker",
-  "description": "Orthographic and phonological spell checker for Classical Sanskrit in Devanagari and IAST, with weighted confusion rules, transliteration, and custom dictionary support."
+  "description": "Orthographic and phonological spell checker for Classical Sanskrit in Devanagari and IAST, with weighted confusion rules, transliteration, and custom dictionary support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

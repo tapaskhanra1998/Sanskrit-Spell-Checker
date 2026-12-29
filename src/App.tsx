@@ -80,7 +80,12 @@ export default function App() {
         if (!active || !data) return;
         setDeepSeekStatus({
           configured: Boolean(data.configured),
-          model: typeof data.model === 'string' ? data.model : 'deepseek-chat',
+          model:
+            typeof data.provider === 'string' && typeof data.model === 'string'
+              ? `${data.provider} · ${data.model}`
+              : typeof data.model === 'string'
+                ? data.model
+                : 'deepseek-chat',
         });
       })
       .catch(() => {

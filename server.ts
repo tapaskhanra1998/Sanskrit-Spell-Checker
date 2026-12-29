@@ -12,20 +12,104 @@ const ALLOWED_DEEPSEEK_HOSTS = new Set([
   'api.siliconflow.cn',
 ]);
 
-function resolveDeepSeekEndpoint(): URL | null {
-  const rawBase = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1').trim();
+function normalizeApiKey(raw: string | undefined): {
+  key: string;
+  hadFormattingIssue: boolean;
+} {
+  if (!raw) return { key: '', hadFormattingIssue: false };
+  let cleaned = raw.trim();
+  let hadFormattingIssue = cleaned !== raw;
+
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+    hadFormattingIssue = true;
+  }
+
+  if (/^Bearer\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^Bearer\s+/i, '').trim();
+    hadFormattingIssue = true;
+  }
+
+  return { key: cleaned, hadFormattingIssue };
+}
+
+function resolveProviderConfig(): {
+  configured: boolean;
+  provider: 'DeepSeek' | 'OpenRouter' | 'SiliconFlow' | 'Unconfigured';
+  endpoint: URL | null;
+  apiKey: string;
+  model: string;
+  keyFormat: 'openrouter' | 'deepseek' | 'other' | 'missing';
+  hadFormattingIssue: boolean;
+  hasGeminiKey: boolean;
+} {
+  const deepSeekNorm = normalizeApiKey(process.env.DEEPSEEK_API_KEY);
+  const openRouterNorm = normalizeApiKey(process.env.OPENROUTER_API_KEY);
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+
+  const usingOpenRouterEnv = !deepSeekNorm.key && Boolean(openRouterNorm.key);
+  const apiKey = usingOpenRouterEnv ? openRouterNorm.key : deepSeekNorm.key;
+  const hadFormattingIssue = usingOpenRouterEnv
+    ? openRouterNorm.hadFormattingIssue
+    : deepSeekNorm.hadFormattingIssue;
+
+  const keyFormat: 'openrouter' | 'deepseek' | 'other' | 'missing' = !apiKey
+    ? 'missing'
+    : apiKey.startsWith('sk-or-')
+      ? 'openrouter'
+      : apiKey.startsWith('sk-')
+        ? 'deepseek'
+        : 'other';
+
+  const explicitBase = process.env.DEEPSEEK_BASE_URL?.trim();
+  const isOpenRouter = usingOpenRouterEnv || keyFormat === 'openrouter' || Boolean(explicitBase?.includes('openrouter.ai'));
+
+  const rawBase = explicitBase
+    ? explicitBase
+    : isOpenRouter
+      ? 'https://openrouter.ai/api/v1'
+      : 'https://api.deepseek.com/v1';
+
+  let endpoint: URL | null = null;
   try {
     const parsed = new URL(rawBase);
-    if (parsed.protocol !== 'https:') return null;
-    if (!ALLOWED_DEEPSEEK_HOSTS.has(parsed.hostname)) return null;
-    const basePath = parsed.pathname.replace(/\/+$/, '');
-    parsed.pathname = `${basePath}/chat/completions`;
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed;
+    if (parsed.protocol === 'https:' && ALLOWED_DEEPSEEK_HOSTS.has(parsed.hostname)) {
+      const basePath = parsed.pathname.replace(/\/+$/, '');
+      parsed.pathname = `${basePath}/chat/completions`;
+      parsed.search = '';
+      parsed.hash = '';
+      endpoint = parsed;
+    }
   } catch {
-    return null;
+    endpoint = null;
   }
+
+  const defaultModel = isOpenRouter
+    ? 'deepseek/deepseek-chat-v3-0324:free'
+    : 'deepseek-chat';
+  const model = (process.env.DEEPSEEK_MODEL?.trim() || defaultModel).slice(0, 100);
+
+  const provider: 'DeepSeek' | 'OpenRouter' | 'SiliconFlow' | 'Unconfigured' = !apiKey
+    ? 'Unconfigured'
+    : endpoint?.hostname === 'openrouter.ai'
+      ? 'OpenRouter'
+      : endpoint?.hostname === 'api.siliconflow.cn'
+        ? 'SiliconFlow'
+        : 'DeepSeek';
+
+  return {
+    configured: Boolean(apiKey && endpoint),
+    provider,
+    endpoint,
+    apiKey,
+    model,
+    keyFormat,
+    hadFormattingIssue,
+    hasGeminiKey,
+  };
 }
 
 interface PaniniRequestBody {
@@ -57,12 +141,14 @@ async function startServer() {
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/panini-status', (_req, res) => {
-    const endpoint = resolveDeepSeekEndpoint();
-    const configured = Boolean(process.env.DEEPSEEK_API_KEY && endpoint);
+    const cfg = resolveProviderConfig();
     res.json({
-      configured,
-      provider: 'DeepSeek',
-      model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+      configured: cfg.configured,
+      provider: cfg.provider,
+      model: cfg.model,
+      keyFormat: cfg.keyFormat,
+      hadFormattingIssue: cfg.hadFormattingIssue,
+      hasGeminiKey: cfg.hasGeminiKey,
     });
   });
 
@@ -77,11 +163,9 @@ async function startServer() {
       return;
     }
 
-    const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
-    const endpoint = resolveDeepSeekEndpoint();
-    const model = (process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim().slice(0, 80);
+    const cfg = resolveProviderConfig();
 
-    if (!apiKey || !endpoint) {
+    if (!cfg.configured || !cfg.endpoint) {
       res.json({
         configured: false,
         source: 'panini-local',
@@ -92,7 +176,7 @@ async function startServer() {
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 20000);
+      const timeout = setTimeout(() => controller.abort(), 25000);
 
       const userPrompt = [
         `Target form: ${word}`,
@@ -103,33 +187,79 @@ async function startServer() {
         .filter(Boolean)
         .join('\n');
 
-      const upstream = await fetch(endpoint.toString(), {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+      };
+
+      if (cfg.provider === 'OpenRouter') {
+        headers['X-Title'] = 'Sanskrit Spell Checker';
+      }
+
+      const requestPayload: Record<string, unknown> = {
+        model: cfg.model,
+        temperature: 0.1,
+        max_tokens: 900,
+        messages: [
+          { role: 'system', content: PANINI_SYSTEM_PROMPT },
+          { role: 'user', content: userPrompt },
+        ],
+      };
+
+      if (cfg.provider === 'DeepSeek') {
+        requestPayload.response_format = { type: 'json_object' };
+      }
+
+      const upstream = await fetch(cfg.endpoint.toString(), {
         method: 'POST',
         signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0.1,
-          max_tokens: 900,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: PANINI_SYSTEM_PROMPT },
-            { role: 'user', content: userPrompt },
-          ],
-        }),
+        headers,
+        body: JSON.stringify(requestPayload),
       });
 
       clearTimeout(timeout);
 
       if (!upstream.ok) {
         const statusCode = upstream.status;
+        let providerDetail = '';
+        try {
+          const errJson = (await upstream.json()) as {
+            error?: { message?: string } | string;
+          };
+          const msg =
+            typeof errJson.error === 'string'
+              ? errJson.error
+              : errJson.error?.message ?? '';
+          providerDetail = msg
+            .replace(/sk-[A-Za-z0-9_-]+/g, '[redacted]')
+            .replace(/Your api key:\s*\S+/gi, 'API key invalid')
+            .replace(/\*{2,}[A-Za-z0-9_-]+/g, '[redacted]')
+            .trim()
+            .slice(0, 180);
+        } catch {
+          providerDetail = '';
+        }
+
+        let helpfulHint = `${cfg.provider} request failed with status ${statusCode}.`;
+        if (statusCode === 401) {
+          helpfulHint =
+            cfg.keyFormat === 'other'
+              ? `${cfg.provider} rejected the API key (401). Make sure DEEPSEEK_API_KEY in Settings > Secrets is a valid DeepSeek key (sk-...) or OpenRouter key (sk-or-...).`
+              : `${cfg.provider} rejected the API key (401 Unauthorized). Check or regenerate the key in Settings > Secrets (and confirm no extra characters or expired key).`;
+        } else if (statusCode === 402) {
+          helpfulHint = `${cfg.provider} returned 402 (insufficient balance). For free DeepSeek access, use an OpenRouter key (sk-or-...) with model deepseek/deepseek-chat-v3-0324:free.`;
+        } else if (statusCode === 404) {
+          helpfulHint = `${cfg.provider} could not find model "${cfg.model}" (404). Update DEEPSEEK_MODEL in Settings > Secrets.`;
+        } else if (statusCode === 429) {
+          helpfulHint = `${cfg.provider} rate-limited this request (429). Please wait a moment and try again.`;
+        }
+
         res.status(502).json({
           configured: true,
+          provider: cfg.provider,
+          statusCode,
           source: 'error',
-          error: `DeepSeek request failed with status ${statusCode}. Falling back to built-in Pāṇinian rules.`,
+          error: providerDetail ? `${helpfulHint} (${providerDetail})` : helpfulHint,
         });
         return;
       }
@@ -141,19 +271,31 @@ async function startServer() {
       if (!rawContent) {
         res.status(502).json({
           configured: true,
+          provider: cfg.provider,
           source: 'error',
-          error: 'Empty response received from DeepSeek.',
+          error: `Empty response received from ${cfg.provider}.`,
         });
         return;
       }
 
-      const cleanedJson = rawContent.replace(/^```(?:json)?\s*|\s*```$/g, '');
-      const parsed = JSON.parse(cleanedJson);
+      // Extract JSON even if wrapped in markdown fences or thinking tags
+      const stripped = rawContent
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/^```(?:json)?\s*|\s*```$/g, '')
+        .trim();
+      const firstBrace = stripped.indexOf('{');
+      const lastBrace = stripped.lastIndexOf('}');
+      const jsonCandidate =
+        firstBrace !== -1 && lastBrace > firstBrace
+          ? stripped.slice(firstBrace, lastBrace + 1)
+          : stripped;
+      const parsed = JSON.parse(jsonCandidate);
 
       res.json({
         configured: true,
+        provider: cfg.provider,
         source: 'deepseek',
-        modelLabel: model,
+        modelLabel: cfg.model,
         analysis: {
           word: typeof parsed.word === 'string' ? parsed.word : word,
           verdict:
@@ -170,14 +312,15 @@ async function startServer() {
           derivation: Array.isArray(parsed.derivation) ? parsed.derivation.slice(0, 10) : [],
           commentaryNote: typeof parsed.commentaryNote === 'string' ? parsed.commentaryNote : '',
           source: 'deepseek',
-          modelLabel: model,
+          modelLabel: `${cfg.provider} · ${cfg.model}`,
         },
       });
     } catch {
       res.status(502).json({
         configured: true,
+        provider: cfg.provider,
         source: 'error',
-        error: 'Unable to reach DeepSeek right now. Showing built-in Pāṇinian rule analysis.',
+        error: `Unable to reach ${cfg.provider} or parse its response. Showing built-in Pāṇinian rule analysis.`,
       });
     }
   });
