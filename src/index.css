@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-serif: "Source Serif 4", Georgia, serif;
+  --font-devanagari: "Noto Serif Devanagari", "Kohinoor Devanagari", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  .devanagari {
+    font-family: var(--font-devanagari);
+    line-height: 1.75;
+  }
+
+  .serif-heading {
+    font-family: var(--font-serif);
+    text-wrap: balance;
+  }
+}
+
+.spell-error {
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: #b91c1c;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 4px;
+}
+
+.spell-variant {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: #b45309;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
